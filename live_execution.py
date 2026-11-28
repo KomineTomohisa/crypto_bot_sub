@@ -539,6 +539,16 @@ class LiveExecutionMixin:
                     context['notification'].setdefault('signals', {})['sell_signal' if side == 'BUY' else 'buy_signal'] = True
             except (ExecutionError, TypeError, ValueError, KeyError):
                 pass  # Optional notification evidence cannot alter an order decision.
+        # Observe the already-acquired public quote; never add a request or
+        # change entry permission when optional telemetry is unavailable.
+        try:
+            from entry_observation import observe_entry
+            context['entry_observation'] = observe_entry(
+                bar, raw['decision_price'], side,
+                getattr(self, '_latest_market_quotes', {}).get(symbol), datetime.now(timezone.utc))
+            record_bot_event(self, 'entry_observation', {'symbol': symbol, **context['entry_observation']})
+        except Exception as exc:
+            context['entry_observation'] = {'mode':'observe_only','status':'unavailable','error_type':type(exc).__name__}
         result = service.submit(
             self.symbol_mapping[symbol],
             side,

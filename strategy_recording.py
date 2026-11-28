@@ -38,6 +38,7 @@ SOURCE_FILES = (
     "exit_protection.py",
     "market_quotes.py",
     "position_monitor.py",
+    "entry_observation.py",
     "trading_execution.py",
     "execution_store.py",
     "backtest_data.py",

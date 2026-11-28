@@ -2841,6 +2841,13 @@ class CryptoTradingBot(LiveExecutionMixin):
                 observed_at = now_jst()
                 quote = parse_ticker(data, gmo_symbol, observed_at)
                 rows = data['data'] if isinstance(data['data'], list) else [data['data']]
+                matched = next(item for item in rows if item.get('symbol') == gmo_symbol)
+                if not hasattr(self, '_latest_market_quotes'):
+                    self._latest_market_quotes = {}
+                self._latest_market_quotes[symbol] = {
+                    'bid': matched.get('bid'), 'ask': matched.get('ask'),
+                    'last': matched.get('last'), 'quoted_at': quote.quoted_at.isoformat(),
+                }
                 record_bot_event(self, 'ticker_response', {
                     'symbol': symbol, 'status': data['status'],
                     'tickers': [{key: item.get(key) for key in ('symbol', 'timestamp', 'bid', 'ask', 'last')} for item in rows],
