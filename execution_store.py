@@ -77,6 +77,12 @@ class ExecutionStore:
             row = conn.execute(text("""SELECT job_id FROM bot_notification_outbox
                 WHERE account_key=:a AND delivered_at IS NULL AND terminal_reason IS NULL
                   AND next_attempt_at<=:now AND (claim_until IS NULL OR claim_until<=:now)
+                    AND NOT EXISTS (SELECT 1 FROM bot_notification_outbox deferred
+                        WHERE deferred.account_key=bot_notification_outbox.account_key
+                          AND deferred.channel=bot_notification_outbox.channel
+                          AND deferred.delivered_at IS NULL AND deferred.terminal_reason IS NULL
+                          AND deferred.last_error_type IN ('LineMessageQuotaExceeded','LineRateLimited')
+                          AND deferred.next_attempt_at>:now)
                 ORDER BY created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED"""),{'a':account,'now':at}).first()
             if row is None:
                 return None
@@ -98,10 +104,13 @@ class ExecutionStore:
                  'subject':subject,'body':body,'route':route_hash}).mappings().first()
             return dict(row) if row is not None else None
 
-    def finish_notification(self, account, job, delivered, *, error_type=None, terminal_reason=None, now=None):
+    def finish_notification(self, account, job, delivered, *, error_type=None, terminal_reason=None, now=None, channel_retry_seconds=None):
+        if channel_retry_seconds is not None and (type(channel_retry_seconds) is not int or not 1 <= channel_retry_seconds <= 3600):
+            raise ValueError('Invalid channel retry interval')
         with self.engine.begin() as conn:
             at = timestamp(now) if now is not None else conn.execute(text('SELECT clock_timestamp()')).scalar_one()
             delay = min(1800, 30 * 2**min(max(job['attempts']-1,0),6))
+            if channel_retry_seconds is not None:delay=max(delay,channel_retry_seconds)
             row = conn.execute(text("""UPDATE bot_notification_outbox
                 SET delivered_at=CASE WHEN :sent THEN :now ELSE delivered_at END,
                     next_attempt_at=:next,last_error_type=:error,terminal_reason=:terminal,
@@ -110,6 +119,12 @@ class ExecutionStore:
                   AND delivered_at IS NULL AND terminal_reason IS NULL RETURNING job_id"""),
                 {'a':account,'id':job['job_id'],'token':job['claim_token'],'sent':bool(delivered),
                  'now':at,'next':at+timedelta(seconds=delay),'error':error_type,'terminal':terminal_reason}).first()
+            if row is not None and channel_retry_seconds is not None and not delivered and terminal_reason is None:
+                conn.execute(text("""UPDATE bot_notification_outbox
+                    SET next_attempt_at=GREATEST(next_attempt_at,:until)
+                    WHERE account_key=:a AND channel=:channel AND delivered_at IS NULL
+                      AND terminal_reason IS NULL AND (claim_until IS NULL OR claim_until<=:now)"""),
+                    {'a':account,'channel':job['channel'],'until':at+timedelta(seconds=channel_retry_seconds),'now':at})
             return row is not None
 
     def _queue_execution_notifications(self, conn, intent, *, recovered=False):
@@ -315,6 +330,62 @@ class ExecutionStore:
             return conn.execute(text("""UPDATE bot_close_batches SET payload=CAST(:payload AS jsonb)
                 WHERE account_key=:a AND batch_id=:id RETURNING payload"""),
                 {**params, 'payload': json_value(resolved)}).scalar_one()
+
+    def finish_reconciled_close_request(self, account, symbol, batch_id, exchange_positions):
+        """Retire only unresolved targets proven fully closed by finalized fills.
+
+        Empty exchange results alone are never completion evidence. This does
+        not invent a fill, alter a position, or close replacement exposure.
+        """
+        if not isinstance(exchange_positions, list):
+            raise ExecutionError('Invalid close recovery position snapshot')
+        current_ids = {str(p['positionId']) for p in exchange_positions}
+        params = {'a': account, 'symbol': symbol, 'id': batch_id}
+        with self.engine.begin() as conn:
+            conn.execute(text('SELECT pg_advisory_xact_lock(hashtextextended(:a,0))'), params)
+            saved = conn.execute(text("""SELECT payload FROM bot_close_batches
+                WHERE account_key=:a AND symbol=:symbol AND batch_id=:id AND NOT completed
+                FOR UPDATE"""), params).scalar()
+            if saved is None or saved.get('positions') is not None:
+                return False
+            ids = saved.get('target_ids')
+            if (not ids or len(set(ids)) != len(ids) or current_ids.intersection(ids)
+                    or saved.get('side') not in ('long','short')):
+                return False
+            params.update(ids=ids, open_side='BUY' if saved['side']=='long' else 'SELL',
+                          close_side='SELL' if saved['side']=='long' else 'BUY')
+            if conn.execute(text("""SELECT 1 FROM bot_order_intents
+                WHERE account_key=:a AND NOT finalized
+                  AND (symbol=:symbol OR position_id=ANY(:ids)) LIMIT 1"""), params).first():
+                return False
+            rows = list(conn.execute(text("""SELECT f.position_id,
+                sum(f.size) FILTER(WHERE f.settle_type='OPEN') AS opened,
+                sum(f.size) FILTER(WHERE f.settle_type='CLOSE') AS closed,
+                bool_and(f.symbol=:symbol AND i.symbol=:symbol AND i.account_key=:a AND i.finalized
+                  AND i.settle_type=f.settle_type AND i.side=f.side
+                  AND ((f.settle_type='OPEN' AND f.side=:open_side)
+                    OR (f.settle_type='CLOSE' AND f.side=:close_side))) AS verified
+                FROM bot_execution_fills f JOIN bot_order_intents i USING(client_order_id)
+                WHERE f.account_key=:a AND f.position_id=ANY(:ids) GROUP BY f.position_id"""), params).mappings())
+            if {r['position_id'] for r in rows} != set(ids):
+                return False
+            if any(not r['verified'] or not r['opened'] or r['opened'] != r['closed'] for r in rows):
+                return False
+            if conn.execute(text('SELECT 1 FROM positions WHERE position_id=ANY(:ids) AND size<>0 LIMIT 1'), params).first():
+                return False
+            sizes = saved.get('target_sizes')
+            if sizes is None and saved.get('target_total') is None:
+                return False
+            if sizes is not None and (set(sizes) != set(ids) or any(decimal(sizes[r['position_id']],positive=True)>r['opened'] for r in rows)):
+                return False
+            if saved.get('target_total') is not None and decimal(saved['target_total'],positive=True)>sum(r['opened'] for r in rows):
+                return False
+            conn.execute(text("""UPDATE bot_close_batches SET completed=true,completed_at=now(),
+                payload=payload || '{"completion_evidence":"finalized_fills_and_absent_exchange_targets"}'::jsonb
+                WHERE account_key=:a AND symbol=:symbol AND batch_id=:id AND NOT completed"""), params)
+            conn.execute(text("""UPDATE bot_order_intents SET context=context || '{"close_batch_done": true}'::jsonb
+                WHERE account_key=:a AND context #>> '{close_batch,id}'=:id"""), params)
+            return True
 
     def close_batch_remaining(self, account, batch):
         if batch.get('positions') is None:

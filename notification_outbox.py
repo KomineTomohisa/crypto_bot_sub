@@ -8,6 +8,26 @@ import threading
 from trade_notifications import compose_execution_notice
 
 
+class DeliveryDeferred(Exception):
+    """Safe delivery classification; never carries response bodies or tokens."""
+    def __init__(self, reason, retry_seconds):
+        self.reason = reason
+        self.retry_seconds = retry_seconds
+        super().__init__(reason)
+
+
+def line_retry_failure(response):
+    if response.status_code != 429:
+        return None
+    try:
+        message = response.json().get('message')
+    except (ValueError, AttributeError, TypeError):
+        message = None
+    if message == 'You have reached your monthly limit.':
+        return DeliveryDeferred('LineMessageQuotaExceeded', 3600)
+    return DeliveryDeferred('LineRateLimited', 60)
+
+
 def route_fingerprint(channel, destination):
     value = sorted(destination) if channel=='email' else destination
     return hashlib.sha256(json.dumps([channel,value],ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
@@ -32,7 +52,7 @@ class NotificationOutboxWorker:
     def process_one(self):
         job=self.store.claim_notification(self.account)
         if job is None:return False
-        delivered=False;terminal=None;error=None
+        delivered=False;terminal=None;error=None;retry_seconds=None
         try:
             if not self.enabled(job['kind']):
                 error='DeliveryDisabled'
@@ -63,10 +83,15 @@ class NotificationOutboxWorker:
                             delivered=self.deliver(job['channel'],frozen['subject'],frozen['body'],
                                                    job['kind'],job['job_id'],route) is True
                             if not delivered:error='DeliveryNotConfirmed'
+        except DeliveryDeferred as exc:
+            error=exc.reason
+            retry_seconds=exc.retry_seconds
         except Exception as exc:
             error=type(exc).__name__
         try:
-            self.store.finish_notification(self.account,job,delivered,error_type=error,terminal_reason=terminal)
+            options={'error_type':error,'terminal_reason':terminal}
+            if retry_seconds is not None:options['channel_retry_seconds']=retry_seconds
+            self.store.finish_notification(self.account,job,delivered,**options)
         except Exception as exc:
             self.logger.error('Notification acknowledgement failed (%s); persisted lease retained',type(exc).__name__)
         if terminal:

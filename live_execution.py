@@ -539,6 +539,16 @@ class LiveExecutionMixin:
                     context['notification'].setdefault('signals', {})['sell_signal' if side == 'BUY' else 'buy_signal'] = True
             except (ExecutionError, TypeError, ValueError, KeyError):
                 pass  # Optional notification evidence cannot alter an order decision.
+        # Observe the already-acquired public quote; never add a request or
+        # change entry permission when optional telemetry is unavailable.
+        try:
+            from entry_observation import observe_entry
+            context['entry_observation'] = observe_entry(
+                bar, raw['decision_price'], side,
+                getattr(self, '_latest_market_quotes', {}).get(symbol), datetime.now(timezone.utc))
+            record_bot_event(self, 'entry_observation', {'symbol': symbol, **context['entry_observation']})
+        except Exception as exc:
+            context['entry_observation'] = {'mode':'observe_only','status':'unavailable','error_type':type(exc).__name__}
         result = service.submit(
             self.symbol_mapping[symbol],
             side,
@@ -747,8 +757,16 @@ class LiveExecutionMixin:
             return
         positions = service.gateway.positions(self.symbol_mapping[symbol])
         if batch.get('positions') is None:
+            if service.store.finish_reconciled_close_request(
+                    service.account, self.symbol_mapping[symbol], batch['id'], positions):
+                self._sync_live_positions(symbol)
+                if stats is not None:self._refresh_live_stats(stats)
+                self.logger.info('%s: obsolete close request completed from finalized fill evidence; no order sent',symbol)
+                return
             targets = set(batch['target_ids'])
             selected = [p for p in positions if str(p['positionId']) in targets]
+            if not selected:
+                raise ExecutionError('Close request targets absent without verified completion evidence')
             batch = service.store.resolve_close_batch(
                 service.account, self.symbol_mapping[symbol], batch['id'], selected
             )

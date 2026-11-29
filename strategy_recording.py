@@ -38,6 +38,8 @@ SOURCE_FILES = (
     "exit_protection.py",
     "market_quotes.py",
     "position_monitor.py",
+    "entry_observation.py",
+    "entry_filters.py",
     "trading_execution.py",
     "execution_store.py",
     "backtest_data.py",
@@ -485,6 +487,7 @@ def record_feature_snapshot(
                 "hourly": history_quality(raw60, observed_at, 60),
             },
             "signals_hash": digest(signals),
+                "entry_filter_audit": getattr(bot, "_entry_filter_audits", {}).get(symbol),
             "hourly_features_hash": digest(hourly_features),
         }
         if isinstance(recorder, BackgroundJournal):
