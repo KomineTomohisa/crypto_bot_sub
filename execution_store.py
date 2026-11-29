@@ -77,6 +77,12 @@ class ExecutionStore:
             row = conn.execute(text("""SELECT job_id FROM bot_notification_outbox
                 WHERE account_key=:a AND delivered_at IS NULL AND terminal_reason IS NULL
                   AND next_attempt_at<=:now AND (claim_until IS NULL OR claim_until<=:now)
+                    AND NOT EXISTS (SELECT 1 FROM bot_notification_outbox deferred
+                        WHERE deferred.account_key=bot_notification_outbox.account_key
+                          AND deferred.channel=bot_notification_outbox.channel
+                          AND deferred.delivered_at IS NULL AND deferred.terminal_reason IS NULL
+                          AND deferred.last_error_type IN ('LineMessageQuotaExceeded','LineRateLimited')
+                          AND deferred.next_attempt_at>:now)
                 ORDER BY created_at,job_id LIMIT 1 FOR UPDATE SKIP LOCKED"""),{'a':account,'now':at}).first()
             if row is None:
                 return None
@@ -98,10 +104,13 @@ class ExecutionStore:
                  'subject':subject,'body':body,'route':route_hash}).mappings().first()
             return dict(row) if row is not None else None
 
-    def finish_notification(self, account, job, delivered, *, error_type=None, terminal_reason=None, now=None):
+    def finish_notification(self, account, job, delivered, *, error_type=None, terminal_reason=None, now=None, channel_retry_seconds=None):
+        if channel_retry_seconds is not None and (type(channel_retry_seconds) is not int or not 1 <= channel_retry_seconds <= 3600):
+            raise ValueError('Invalid channel retry interval')
         with self.engine.begin() as conn:
             at = timestamp(now) if now is not None else conn.execute(text('SELECT clock_timestamp()')).scalar_one()
             delay = min(1800, 30 * 2**min(max(job['attempts']-1,0),6))
+            if channel_retry_seconds is not None:delay=max(delay,channel_retry_seconds)
             row = conn.execute(text("""UPDATE bot_notification_outbox
                 SET delivered_at=CASE WHEN :sent THEN :now ELSE delivered_at END,
                     next_attempt_at=:next,last_error_type=:error,terminal_reason=:terminal,
@@ -110,6 +119,12 @@ class ExecutionStore:
                   AND delivered_at IS NULL AND terminal_reason IS NULL RETURNING job_id"""),
                 {'a':account,'id':job['job_id'],'token':job['claim_token'],'sent':bool(delivered),
                  'now':at,'next':at+timedelta(seconds=delay),'error':error_type,'terminal':terminal_reason}).first()
+            if row is not None and channel_retry_seconds is not None and not delivered and terminal_reason is None:
+                conn.execute(text("""UPDATE bot_notification_outbox
+                    SET next_attempt_at=GREATEST(next_attempt_at,:until)
+                    WHERE account_key=:a AND channel=:channel AND delivered_at IS NULL
+                      AND terminal_reason IS NULL AND (claim_until IS NULL OR claim_until<=:now)"""),
+                    {'a':account,'channel':job['channel'],'until':at+timedelta(seconds=channel_retry_seconds),'now':at})
             return row is not None
 
     def _queue_execution_notifications(self, conn, intent, *, recovered=False):

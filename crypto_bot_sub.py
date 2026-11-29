@@ -2242,6 +2242,7 @@ class CryptoTradingBot(LiveExecutionMixin):
 
     def _send_line(self, subject: str, body: str, *, retry_key=None, recipient=None) -> bool:
         """LINE Messaging API 送信（宛先は DB→ENV の順で解決。なければ黙ってスキップ）"""
+        from notification_outbox import DeliveryDeferred, line_retry_failure
         try:
             # 宛先解決：DB（user_id 紐づけ）→ 環境変数 LINE_DEFAULT_USER_ID
             line_user_id = recipient
@@ -2269,6 +2270,8 @@ class CryptoTradingBot(LiveExecutionMixin):
                             uuid.UUID(response.headers.get('x-line-accepted-request-id',''))
                             accepted=True
                         except (ValueError,TypeError,AttributeError):pass
+                    failure=line_retry_failure(response)
+                    if failure is not None:raise failure
                     if accepted:self.logger.info('LINE送信受付を確認（永続通知）')
                     else:self.logger.warning('LINE永続通知の送信未確認 (HTTP %s)',response.status_code)
                     return accepted
@@ -2284,6 +2287,8 @@ class CryptoTradingBot(LiveExecutionMixin):
             else:
                 self.logger.warning("LINE送信失敗（詳細は直前のログ参照）")
             return bool(ok)
+        except DeliveryDeferred:
+            raise
         except Exception as e:
             # 失敗してもボットは止めない
             self.logger.warning('LINE送信エラー (%s)', type(e).__name__)
