@@ -757,8 +757,16 @@ class LiveExecutionMixin:
             return
         positions = service.gateway.positions(self.symbol_mapping[symbol])
         if batch.get('positions') is None:
+            if service.store.finish_reconciled_close_request(
+                    service.account, self.symbol_mapping[symbol], batch['id'], positions):
+                self._sync_live_positions(symbol)
+                if stats is not None:self._refresh_live_stats(stats)
+                self.logger.info('%s: obsolete close request completed from finalized fill evidence; no order sent',symbol)
+                return
             targets = set(batch['target_ids'])
             selected = [p for p in positions if str(p['positionId']) in targets]
+            if not selected:
+                raise ExecutionError('Close request targets absent without verified completion evidence')
             batch = service.store.resolve_close_batch(
                 service.account, self.symbol_mapping[symbol], batch['id'], selected
             )
