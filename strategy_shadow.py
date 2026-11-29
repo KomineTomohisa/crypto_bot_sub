@@ -1,6 +1,6 @@
 """Read-only forward comparison. Virtual accounts have no execution gateway.
 
-Quotes and SR are sampled once per observation and shared by both books. Fills,
+Quotes and SR are sampled once per observation and shared by all books. Fills,
 spread, carry valuation and the conservative cash reserve are estimates, not
 exchange margin/fill emulation. A failed observer never controls live trading.
 """
@@ -30,6 +30,24 @@ from trading_execution import ExecutionError, fallback_exit, normalize_size
 METHODS = ('_get_dynamic_profit_loss_settings', 'calculate_dynamic_exit_levels',
            '_sr_exit_params', '_apply_sr_exit_levels', '_sr_entry_guard_params',
            '_should_block_entry_by_sr', '_evaluate_exit_event', '_apply_short_profit_lock')
+
+STOP90_SHADOW = 'baseline_sl90_shadow_v1'
+SHADOW_CASES = ((BASELINE.version, BASELINE, 1.0),
+                (CANDIDATE.version, CANDIDATE, 1.0),
+                (STOP90_SHADOW, BASELINE, 0.9))
+
+
+def apply_shadow_stop_width(state, multiplier):
+    """Only an isolated virtual strategy receives this exit adapter."""
+    original = state.calculate_dynamic_exit_levels
+    def levels(symbol, history, side, entry):
+        result = dict(original(symbol, history, side, entry))
+        result['stop_loss_price'] = entry + (result['stop_loss_price'] - entry) * multiplier
+        result['stop_loss_ratio'] = result['stop_loss_price'] / entry
+        loss = abs(result['stop_loss_price'] - entry)
+        result['risk_reward_ratio'] = abs(result['take_profit_price'] - entry) / loss if loss else float('inf')
+        return result
+    state.calculate_dynamic_exit_levels = levels
 
 
 def isolated_strategy(methods, selected):
@@ -64,17 +82,24 @@ class ShadowComparison:
         self.symbols = sorted(symbols)
         self.trade_size = positive(trade_size)
         self.methods = methods
-        self.identity = dict(schema='strategy_shadow_v1', account=str(account),
+        self.identity = dict(schema='strategy_shadow_v2', account=str(account),
                              symbols=self.symbols, capital=positive(capital),
                              trade_size=self.trade_size, costs=deepcopy(costs),
                              code=fingerprint or code_fingerprint(),
                              policies=[BASELINE.snapshot(), CANDIDATE.snapshot()],
+                             shadow_cases=[dict(name=n, policy=p.snapshot(), stop_loss_multiplier=m)
+                                           for n, p, m in SHADOW_CASES],
                              execution_model='observed_last_plus_scenario_costs_full_notional_reserve')
         self.books = {}
-        for selected in (BASELINE, CANDIDATE):
-            self.books[selected.version] = dict(
+        for name, selected, multiplier in SHADOW_CASES:
+            state = isolated_strategy(methods, selected)
+            if multiplier != 1.0:
+                apply_shadow_stop_width(state, multiplier)
+            self.books[name] = dict(
                 account=BacktestAccount(capital, self.symbols, costs),
-                strategy=isolated_strategy(methods, selected), cooldown={}, entry_bar={}, trades=[], entries={})
+                strategy=state, stop_loss_multiplier=multiplier,
+                peak_equity=float(capital), max_drawdown=0., max_drawdown_pct=0.,
+                cooldown={}, entry_bar={}, trades=[], entries={})
         self.last = {}
         self.observations = 0
         self.gaps = []
@@ -112,6 +137,7 @@ class ShadowComparison:
             account, state = book['account'], book['strategy']
             state.at, state.zones = at, zones
             account.mark(symbol, quote.price, at)
+            self._observe_equity(book)
             pos = account.positions.get(symbol)
             if pos is not None:
                 result = state._evaluate_exit_event(symbol, frame, pos['side'], pos['entry_price'],
@@ -120,14 +146,15 @@ class ShadowComparison:
                     closed = account.close(symbol, quote.price, at)
                     book['trades'].append(dict(symbol=symbol, side=pos['side'], entry_time=pos['entry_time'],
                                                exit_time=at, entry_price=pos['entry_price'], size=pos['size'],
-                                               reason=result.reason, strategy_policy=state.position_policies[symbol], **closed))
+                                               reason=result.reason, strategy_policy=state.position_policies[symbol],
+                                               shadow_case=name, stop_loss_multiplier=book['stop_loss_multiplier'], **closed))
                     book['cooldown'][symbol] = next_entry_time(at)
             elif fresh:
                 latest, previous = frame.iloc[-2], frame.iloc[-3]
                 direction = entry_side(latest, previous, at, book['cooldown'].get(symbol), policy=state.strategy_policy)
                 bar = str(latest['timestamp'])
                 if direction and book['entry_bar'].get(symbol) != bar:
-                    # No empty SR substitution on a failed read: both books skip entry.
+                    # No empty SR substitution on a failed read: all books skip entry.
                     if any(digest(q) not in zones for q in self.sr_queries(symbol)):
                         continue
                     blocked, _ = state._should_block_entry_by_sr(symbol, direction, quote.price)
@@ -149,11 +176,23 @@ class ShadowComparison:
                         state.short_profit_lock_armed[symbol] = False
                         state.opposite_narrow_state[symbol] = {'long': False, 'short': False}
                         state._last_valid_exit_levels = {k: v for k, v in state._last_valid_exit_levels.items() if k[0] != symbol}
+            self._observe_equity(book)
         self.last[symbol] = at.isoformat()
         self.observations += 1
         self.last_input = dict(symbol=symbol, observed_at=at.isoformat(), quoted_at=str(quote.quoted_at),
                                price=quote.price, features=digest(frame), sr=digest(zones), rule=deepcopy(rule))
         return True
+
+    @staticmethod
+    def _observe_equity(book):
+        account = book['account']
+        equity = account.cash + sum(p['reserved_capital'] +
+                                   (1 if p['side'] == 'long' else -1) * p['size'] * (p['mark_price'] - p['entry_price'])
+                                   for p in account.positions.values())
+        book['peak_equity'] = max(book['peak_equity'], equity)
+        loss = book['peak_equity'] - equity
+        book['max_drawdown'] = max(book['max_drawdown'], loss)
+        book['max_drawdown_pct'] = max(book['max_drawdown_pct'], loss / book['peak_equity'] * 100)
 
     def gap(self, reason, symbol, at):
         self.gaps.append(dict(reason=reason, symbol=symbol, at=str(at)))
@@ -165,6 +204,9 @@ class ShadowComparison:
 
     def report(self):
         books = {name: dict(**book['account'].summary(), trades=len(book['trades']),
+                            stop_loss_multiplier=book['stop_loss_multiplier'],
+                            max_observation_drawdown=book['max_drawdown'],
+                            max_observation_drawdown_pct=book['max_drawdown_pct'],
                             open_positions=len(book['account'].positions)) for name, book in self.books.items()}
         baseline, candidate = books[BASELINE.version], books[CANDIDATE.version]
         trades = {t['trade_id']: t for p in self.actual.values() for t in p.get('trades', []) if t.get('trade_id')}
@@ -182,6 +224,8 @@ class ShadowComparison:
                                         actual_minus_estimated_price=float(real_price) - simulated['price'] if real_price is not None and simulated else None))
         return dict(observations=self.observations, books=books,
                     candidate_minus_baseline_equity=candidate['ending_equity'] - baseline['ending_equity'],
+                    shadow_minus_baseline_equity={n: b['ending_equity'] - baseline['ending_equity']
+                                                 for n, b in books.items() if n != BASELINE.version},
                     actual_order_results=len(self.actual), actual_recorded_pnl=actual_profit,
                     actual_comparison_status='different_holdings_and_fills_not_a_controlled_profit_comparison',
                     baseline_shadow_realized_minus_actual_recorded_pnl=baseline['realized_profit'] - actual_profit,
@@ -198,6 +242,8 @@ class ShadowComparison:
                 cooldown=book['cooldown'], entry_bar=book['entry_bar'], trades=book['trades'], entries=book['entries'],
                 position_policies=state.position_policies, armed=state.short_profit_lock_armed,
                 narrow=state.opposite_narrow_state,
+                peak_equity=book['peak_equity'], max_drawdown=book['max_drawdown'],
+                max_drawdown_pct=book['max_drawdown_pct'],
                 levels=[[list(k), v] for k, v in state._last_valid_exit_levels.items()])
         return json_value(dict(identity=self.identity, books=books, last=self.last, observations=self.observations,
                                gaps=self.gaps, actual=self.actual, last_input=self.last_input, report=self.report()))
@@ -207,6 +253,8 @@ class ShadowComparison:
             raise ValueError('Shadow configuration/source changed; use a new comparison directory')
         for name, stored in saved['books'].items():
             book, state = self.books[name], self.books[name]['strategy']
+            for field in ('peak_equity', 'max_drawdown', 'max_drawdown_pct'):
+                book[field] = stored[field]
             data = deepcopy(stored['account'])
             data['now'] = stamp(data['now']) if data['now'] else None
             for pos in data['positions'].values():
@@ -226,7 +274,7 @@ class ShadowComparison:
             book['entries'] = stored['entries']
             state.position_policies = {s: policy(p).snapshot() for s, p in stored['position_policies'].items()}
             for s in data['positions']:
-                if state.position_policies.get(s) != policy(name).snapshot():
+                if state.position_policies.get(s) != state.strategy_policy.snapshot():
                     raise ValueError('Virtual position lost its entry policy')
             if any(type(v) is not bool for v in stored['armed'].values()):
                 raise ValueError('Invalid saved profit lock')
