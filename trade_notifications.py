@@ -56,7 +56,7 @@ def entry_snapshot(snapshot, indicators):
                            ('EMA短期', 'ema_fast'), ('EMA長期', 'ema_slow')]
     }
     signals = {}
-    for key in ('buy_signal', 'sell_signal'):
+    for key in ('buy_signal', 'sell_signal', 'entry_long_signal', 'entry_long_ema25_rising'):
         value = snapshot.get(key)
         if type(value).__name__ in ('bool', 'bool_'):
             signals[key] = bool(value)
@@ -110,12 +110,21 @@ def compose_execution_notice(result, *, recovered=False, remaining=None):
         saved = context.get('notification') or {}
         scores = context.get('scores') or {}
         signal_key = 'sell_signal' if long else 'buy_signal'
+        selected = context.get('strategy_policy') or {}
+        new_long = long and isinstance(selected, dict) and selected.get('version') == 'long_ema25_no_symbol_v1'
+        if new_long:
+            signal_key = 'entry_long_signal'
         score_key = 'sell_score' if long else 'buy_score'
         signal = (saved.get('signals') or {}).get(signal_key)
         body += ['', '【エントリー判断の記録】', f'判断足の開始日時: {when(context.get("decision_bar"))}',
                  f'判断足の終値: {amount(context.get("decision_price"))} 円']
         body.append(f'確定足の{"ロング" if long else "ショート"}シグナル: ' +
                     ('成立' if signal is True else '不成立' if signal is False else '記録なし'))
+        if new_long:
+            rising = (saved.get('signals') or {}).get('entry_long_ema25_rising')
+            body.append('EMA25が1時間前より上向き: ' +
+                        ('成立' if rising is True else '不成立' if rising is False else '記録なし'))
+            body.append('ロング条件: 共通除外を維持し、銘柄別の除外を省略')
         consecutive = False
         try:
             latest_bar = datetime.fromisoformat(str(context.get('decision_bar')))

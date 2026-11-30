@@ -4906,6 +4906,13 @@ class CryptoTradingBot(LiveExecutionMixin):
             sim_rules=lambda frame: self._apply_rule_thresholds(
                 frame, symbol, timeframe="15m", version=getattr(self, "rules_version", None)),
         )
+        from entry_filters import add_long_entry_candidates
+        add_long_entry_candidates(
+            df_5min, symbol,
+            static_rules=(self.exchange_settings_gmo.get("live_trade", False)
+                          or getattr(self, "is_backtest", False)),
+            sell_threshold=sell_signal_threshold,
+        )
         if not hasattr(self, '_entry_filter_audits'):
             self._entry_filter_audits = {}
         self._entry_filter_audits[symbol] = audit
@@ -5059,6 +5066,8 @@ class CryptoTradingBot(LiveExecutionMixin):
                 mask = df_5min['ema_deviation'] > max_deviation
                 df_5min.loc[mask & valid_records, 'buy_signal'] = False
                 df_5min.loc[mask & valid_records, 'sell_signal'] = False
+                if 'entry_long_signal' in df_5min.columns:
+                    df_5min.loc[(mask & valid_records) | ~valid_records, 'entry_long_signal'] = False
                 df_5min.loc[~valid_records, ['buy_signal', 'sell_signal']] = False
                 
                 # 変更されたシグナルをカウント（ログ出力用）
@@ -8790,7 +8799,7 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=["backtest", "live", "paper"], help="実行モード (backtest / live / paper)")
     parser.add_argument("--days", type=int, default=60, help="バックテスト日数 (デフォルト: 60)")
     parser.add_argument("--backtest-costs", type=str, help="バックテスト費用シナリオのJSONファイル")
-    parser.add_argument('--strategy-policy', choices=['baseline_v1', 'adx30_no_short_lock_v1'], default='baseline_v1', help='新規建玉の戦略設定（既存建玉は保存済み設定を維持）')
+    parser.add_argument('--strategy-policy', choices=['baseline_v1', 'adx30_no_short_lock_v1', 'long_ema25_no_symbol_v1'], default='baseline_v1', help='新規建玉の戦略設定（既存建玉は保存済み設定を維持）')
     parser.add_argument('--shadow-costs', type=str, help='実注文を出さない baseline/candidate 並行比較の費用JSON。live専用')
     parser.add_argument("--capital", type=int, default=200000, help="初期資金 (円)")
     parser.add_argument("--test", action="store_true", help="テストモード（取引額を半分にする等）")
@@ -8824,6 +8833,7 @@ if __name__ == "__main__":
     bot = CryptoTradingBot(initial_capital=args.capital, test_mode=args.test, user_id=args.user_id)
     from strategy_policy import policy as parse_strategy_policy
     bot.strategy_policy = parse_strategy_policy(args.strategy_policy)
+    bot.logger.info('新規エントリー戦略: %s', bot.strategy_policy.version)
     if args.shadow_costs:
         from backtest_costs import BacktestAccount
         BacktestAccount(args.capital, bot.symbols, shadow_cost_config)

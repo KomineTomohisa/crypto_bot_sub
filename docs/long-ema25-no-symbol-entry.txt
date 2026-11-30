@@ -1,0 +1,29 @@
+Long admission policy: long_ema25_no_symbol_v1
+
+Explicit opt-in via --strategy-policy long_ema25_no_symbol_v1. CLI default remains baseline_v1.
+The policy uses two consecutive closed entry_long_signal rows. These exclude only
+the static, symbol-specific long exclusions; symbol-specific short exclusions,
+common RSI/CCI/overheat requirements, MACD readiness and exclusions, EMA history
+and EMA deviation requirements remain. Short still has priority.
+
+The latest closed 15-minute EMA25 must be strictly greater than its value four
+bars earlier. All five bars must be consecutive and the EMA endpoints finite
+and positive. Missing candidate fields or incomplete history block new longs.
+Simulation-only dynamic DB rules are not relaxed by this policy.
+
+Original buy_signal/sell_signal are preserved for exit logic and legacy shadow
+books. Existing positions keep their recorded strategy policy. The new policy
+uses the same stop width, profit-lock settings and exit formulas as baseline.
+No DB migration or SR change is part of this feature.
+
+Research reference: outputs/backtests/long_ablation_20261130/symbol__on.json in
+the primary workspace. May 1 to November 21, 2026; scenario costs, Bitbank price
+proxy and explored period. 502 closes, 103 longs, net equity +22,816.3582368 JPY,
+max observed DD 7.1827631%. These figures do not predict live profit.
+
+Deployment: update only crypto_bot_sub.py, entry_filters.py, strategy_decisions.py
+and strategy_policy.py, plus the policy-aware trade_notifications.py formatter,
+from the feature commit. Preserve db.py and existing SR
+settings. Select the new policy in a service drop-in, retain all other argv, and
+archive the complete old shadow phase before the source fingerprint changes.
+Rollback restores the code and removes/restores that drop-in together.

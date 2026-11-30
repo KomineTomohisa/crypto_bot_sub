@@ -43,7 +43,7 @@ def _flag(value):
 
 def entry_side(latest, previous, observed_at, blocked_until=None, *, policy=None):
     """Two consecutive closed signals; Short retains the live loop's priority."""
-    from strategy_policy import adx_entry_ready
+    from strategy_policy import adx_entry_ready, policy as parse_policy, LONG_EMA_NO_SYMBOL
     observed_at = jst_timestamp(observed_at)
     if blocked_until is not None and observed_at < jst_timestamp(blocked_until):
         return None
@@ -58,8 +58,14 @@ def entry_side(latest, previous, observed_at, blocked_until=None, *, policy=None
         previous.get("buy_signal", False)
     ):
         return "short"
-    if _flag(latest.get("sell_signal", False)) and _flag(
-        previous.get("sell_signal", False)
+    selected = parse_policy(policy)
+    long_flag = 'entry_long_signal' if selected.version == LONG_EMA_NO_SYMBOL.version else 'sell_signal'
+    if selected.version == LONG_EMA_NO_SYMBOL.version and not _flag(
+        latest.get('entry_long_ema25_rising', False)
+    ):
+        return None
+    if _flag(latest.get(long_flag, False)) and _flag(
+        previous.get(long_flag, False)
     ):
         return "long"
     return None
