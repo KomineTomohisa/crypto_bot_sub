@@ -1,0 +1,13 @@
+[Unit]
+Description=Preserve crypto bot recording disk space without deleting evidence
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/crypto-preserve-recordings.py
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=25%
+TimeoutStartSec=20min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/crypto/crypto_bot/logs /home/crypto/crypto_bot/shadow
