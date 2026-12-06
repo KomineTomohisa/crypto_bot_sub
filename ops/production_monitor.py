@@ -12,6 +12,38 @@ import ssl
 import subprocess
 import tempfile
 import time
+import urllib.request
+from urllib.parse import urlsplit
+from uuid import UUID
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def heartbeat(checks):
+    """Send no operational data, and never signal success on an unhealthy run."""
+    url = os.environ.get('MONITOR_HEARTBEAT_URL', '')
+    if not url:
+        return 'unconfigured'
+    if os.environ.get('MONITOR_HEARTBEAT_PAUSED') == '1':
+        return 'paused'
+    if not checks or not all(item[0] for item in checks.values()):
+        return 'withheld_unhealthy'
+    parts = urlsplit(url)
+    if (parts.scheme != 'https' or parts.netloc != 'hc-ping.com'
+            or parts.query or parts.fragment):
+        raise ValueError('Unsupported heartbeat endpoint')
+    identifier = parts.path.removeprefix('/')
+    if str(UUID(identifier)) != identifier:
+        raise ValueError('Invalid heartbeat identifier')
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(urllib.request.Request(url, method='GET'), timeout=8) as response:
+        # Healthchecks can return HTTP 200 even for invalid or rate-limited IDs.
+        if response.status != 200 or response.read(128).strip() != b'OK':
+            raise RuntimeError('Heartbeat not acknowledged')
+    return 'sent'
 
 
 def check(command):
@@ -107,12 +139,18 @@ def main():
     print(json.dumps({k: {'healthy': v[0], 'detail': v[1]} for k, v in checks.items()}), flush=True)
     if args.dry_run:
         return 0 if all(v[0] for v in checks.values()) else 1
+    heartbeat_failed = False
+    try:
+        print(json.dumps({'heartbeat': heartbeat(checks)}), flush=True)
+    except Exception as exc:
+        print(json.dumps({'heartbeat_failed': type(exc).__name__}), flush=True)
+        heartbeat_failed = True
     # systemd prevents overlapping runs; a corrupt state fails visibly instead
     # of silently resetting acknowledged incidents.
     state = json.loads(args.state.read_text()) if args.state.exists() else {}
     errors = process(checks, state, now, notify)
     save(args.state, state)
-    return 1 if errors or not all(v[0] for v in checks.values()) else 0
+    return 1 if errors or heartbeat_failed or not all(v[0] for v in checks.values()) else 0
 
 
 if __name__ == '__main__':
