@@ -2,6 +2,7 @@
 
 buy_signal means short; sell_signal means long. See docs/entry-filters.md.
 """
+import numpy as np
 import pandas as pd
 
 def apply_common_exclusions(df_5min, disable, symbol):
@@ -683,7 +684,8 @@ RULE_INVENTORY = ({'id': 'common.long.rsi_cci_required', 'condition': '~sell_fil
   'target': "['buy_signal', 'sell_signal']"})
 
 
-def apply_entry_exclusions(frame, symbol, *, static_rules, macd_ready, sim_rules=None):
+def apply_entry_exclusions(frame, symbol, *, static_rules, macd_ready, sim_rules=None,
+                           skip_symbol_longs=False):
     """Mutate only existing signal columns; return bounded, JSON-safe evidence.
 
     matched counts include overlap; disabled counts are incremental in rule order.
@@ -692,6 +694,11 @@ def apply_entry_exclusions(frame, symbol, *, static_rules, macd_ready, sim_rules
     audit = {"version": "legacy_filters_v1", "symbol": symbol, "rules": [], "tail": []}
     def disable(rule_id, mask, columns):
         targets = [columns] if isinstance(columns, str) else columns
+        if skip_symbol_longs and rule_id.startswith(symbol + '.'):
+            targets = [target for target in targets if target != 'sell_signal']
+            if not targets:
+                return
+            columns = targets[0] if len(targets) == 1 else targets
         before = frame[targets].copy()
         frame.loc[mask, columns] = False
         matched = mask.fillna(False)
@@ -720,3 +727,26 @@ def apply_entry_exclusions(frame, symbol, *, static_rules, macd_ready, sim_rules
                               "long_allowed": bool(row["sell_signal"]),
                               "matched_rules": [r["id"] for r in audit["rules"] if r["tail_matches"][tail_index]]})
     return audit
+
+
+def add_long_entry_candidates(frame, symbol, *, static_rules, sell_threshold):
+    """Separate admission signals; legacy signals remain the exit/shadow inputs."""
+    frame['entry_long_signal'] = False
+    frame['entry_long_ema25_rising'] = False
+    required = {'sell_score_scaled', 'macd_score_ready', 'EMA_long', 'timestamp'}
+    if frame.empty or not static_rules or not required.issubset(frame.columns):
+        return
+    candidate = frame.copy()
+    candidate['sell_signal'] = candidate['sell_score_scaled'].ge(sell_threshold)
+    apply_entry_exclusions(candidate, symbol, static_rules=True,
+                           macd_ready=candidate['macd_score_ready'],
+                           skip_symbol_longs=True)
+    frame['entry_long_signal'] = candidate['sell_signal'].astype(bool)
+    ema = pd.to_numeric(frame['EMA_long'], errors='coerce')
+    prior = ema.shift(4)
+    times = pd.to_datetime(frame['timestamp'], errors='coerce', utc=True)
+    contiguous = times.diff().eq(pd.Timedelta(minutes=15)).rolling(4, min_periods=4).sum().eq(4)
+    frame['entry_long_ema25_rising'] = (
+        np.isfinite(ema) & np.isfinite(prior) & ema.gt(0) & prior.gt(0)
+        & ema.gt(prior) & contiguous
+    )

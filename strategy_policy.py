@@ -12,7 +12,7 @@ class StrategyPolicy:
     lock_level: float = 0.25
 
     def __post_init__(self):
-        if self.version not in ('baseline_v1', 'adx30_no_short_lock_v1'):
+        if self.version not in ('baseline_v1', 'adx30_no_short_lock_v1', 'long_ema25_no_symbol_v1'):
             raise ValueError('Unknown strategy policy version')
         if type(self.short_profit_lock) is not bool:
             raise ValueError('Profit lock setting must be boolean')
@@ -22,7 +22,7 @@ class StrategyPolicy:
                 raise ValueError('Policy values must be finite numbers')
         if not 0 <= self.entry_adx_min <= 100 or not 0 < self.lock_level <= self.lock_trigger < 100:
             raise ValueError('Invalid strategy policy thresholds')
-        expected = (0, True) if self.version == 'baseline_v1' else (30, False)
+        expected = (30, False) if self.version == 'adx30_no_short_lock_v1' else (0, True)
         if (self.entry_adx_min, self.short_profit_lock) != expected:
             raise ValueError('Policy version does not match its entry/exit rules')
 
@@ -32,6 +32,7 @@ class StrategyPolicy:
 
 BASELINE = StrategyPolicy()
 CANDIDATE = StrategyPolicy('adx30_no_short_lock_v1', 30, False)
+LONG_EMA_NO_SYMBOL = StrategyPolicy('long_ema25_no_symbol_v1')
 
 
 def policy(value=None):
@@ -44,6 +45,8 @@ def policy(value=None):
             return BASELINE
         if value == CANDIDATE.version:
             return CANDIDATE
+        if value == LONG_EMA_NO_SYMBOL.version:
+            return LONG_EMA_NO_SYMBOL
         raise ValueError('Unknown strategy policy')
     if not isinstance(value, dict) or set(value) != set(BASELINE.snapshot()):
         raise ValueError('Incomplete persisted strategy policy')

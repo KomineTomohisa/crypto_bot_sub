@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly crypto bot recording compression and capacity check
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=crypto-recording-space.service
+
+[Install]
+WantedBy=timers.target
