@@ -1,0 +1,10 @@
+[Unit]
+Description=Check crypto production every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+Unit=crypto-production-monitor.service
+
+[Install]
+WantedBy=timers.target

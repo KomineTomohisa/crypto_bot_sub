@@ -1,0 +1,15 @@
+[Unit]
+Description=Independent crypto production checks and SMTP alerts
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/crypto-production-monitor.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/crypto-production-monitor.py
+StateDirectory=crypto-production-monitor
+UMask=0077
+TimeoutStartSec=100
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/home/crypto/crypto_bot
+PrivateTmp=yes
